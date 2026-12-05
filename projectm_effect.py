@@ -69,7 +69,7 @@ keep.
 """
 from __future__ import annotations
 
-__version__ = '0.12.8'
+__version__ = '0.12.9'
 
 import ctypes
 import ctypes.util
@@ -1525,8 +1525,12 @@ class ProjectMEffect(BaseEffect):
 
         deleted_count = 0
         for item in list(self._preset_catalog):
-            source = item.path.resolve()
-            source_key = str(source)
+            # Match on the resolved path, but act on the catalog entry itself:
+            # for a preset that is a symlink, resolving first deleted (or
+            # moved) the real file somewhere else and left the link dangling
+            # (audit 2026-11-26, P1-1).  Only the link is ours to remove.
+            source = item.path
+            source_key = str(source.resolve())
             if source_key not in targets:
                 continue
             try:
@@ -1537,10 +1541,17 @@ class ProjectMEffect(BaseEffect):
                     trash_dir.mkdir(parents=True, exist_ok=True)
                     destination = trash_dir / source.name
                     suffix = 1
-                    while destination.exists():
+                    while destination.exists() or destination.is_symlink():
                         destination = trash_dir / f'{source.stem}-{suffix}{source.suffix}'
                         suffix += 1
-                    shutil.move(str(source), str(destination))
+                    if source.is_symlink():
+                        # Move the link, not what it points at (shutil.move
+                        # copies the target when the trash is on another
+                        # filesystem).
+                        destination.symlink_to(source.readlink())
+                        source.unlink()
+                    else:
+                        shutil.move(str(source), str(destination))
             except OSError as exc:
                 log.warning('ProjectM preset delete failed: %s', exc)
                 continue
