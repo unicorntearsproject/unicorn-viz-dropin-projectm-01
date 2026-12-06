@@ -1,6 +1,6 @@
 # projectm-01 — ProjectM Effect
 
-**Version 0.12.13**
+**Version 0.12.14**
 
 
 A Unicorn Viz drop-in that embeds libprojectM / MilkDrop-style presets inside
@@ -155,6 +155,7 @@ The modal browser UI and hotkey wiring for interactive browsing are tracked in
 
 ## Changelog
 
+- **0.12.14** — On a read-only install (rpm/deb, an all-users Windows install) disabled/deleted preset state and its undo snapshots are saved again, in the per-user state folder (`~/.local/state/unicorn-viz/runtime/projectm/` on Linux) (tools audit A-P2-13); the shipped state file is read in place until then, never copied. A writable install uses exactly the same paths as before.
 - **0.12.13** — Destructive preset-manager keys get a two-press confirmation (audit 2026-11-26 P2-20): `Shift+Delete`, `Delete` in Quarantined and `Shift+Q` arm on the first press (`SURE? …`) and act on a second press within 3 s; auto-repeat, any other key or closing the manager disarms (the key wiring lives in core `unicornviz/hotkeys.py`).  `Ctrl+Z` after a `Shift+Q` now moves the files back to `presets/` (and restores their exclusion entries; `Ctrl+Y` moves them again), refusing without changing anything when a file cannot go back.  projectM renders into a private framebuffer at the effect's size and is blitted into the caller's viewport, so it fills the frame at `render.internal_scale < 1` and fits inside Candy Frame instead of being clipped (P2-22).
 - **0.12.12** — Preset compiles move off the costly frames (audit 2026-11-26 P2-23): the start preset loads when the transition into projectM ends and blends in (the crossfade shows the preset last on screen), and in the preset manager a held Up/Down loads only the preset it stops on (0.15 s settle).  The effects-browser thumbnail no longer drives the on-air projectM engine: it showed a random preset on air and resized the engine twice a frame; it now draws the fallback shader while projectM is on air (P2-25).
 - **0.12.11** — libprojectM no longer leaks GL state into the app: the GL state its render, preset loads and resizes change (framebuffers, viewport, scissor, enables, blend, program, VAO, textures and samplers on units 0-7) is saved before each call and restored after it (audit 2026-11-26 P2-22).  A preset whose file name is not valid UTF-8 loads instead of raising (P2-24).  Bulk enable/disable undo snapshots are written to the app's `runtime/projectm/states/` instead of the drop-in's own `states/` (now git-ignored; undo history from before the move is not carried over) (P2-21).

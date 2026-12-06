@@ -69,7 +69,7 @@ keep.
 """
 from __future__ import annotations
 
-__version__ = '0.12.13'
+__version__ = '0.12.14'
 
 import ctypes
 import ctypes.util
@@ -92,9 +92,30 @@ import numpy as np
 import sdl2
 
 from unicornviz.effects.base import AudioData, BaseEffect
-from unicornviz.paths import APP_ROOT
+from unicornviz.paths import APP_ROOT, resolve_path
+
+try:  # core beta.209+: per-user fallback for a read-only install (A-P2-13)
+    from unicornviz.paths import resolve_writable_path as _resolve_writable_path
+except ImportError:  # older core: state stays under APP_ROOT as before
+    _resolve_writable_path = None
 
 log = logging.getLogger(__name__)
+
+_STATE_REL = Path('runtime') / 'projectm' / 'preset_manager_state.json'
+
+
+def _writable_state_file() -> Path:
+    """The manager state file: under APP_ROOT unless that is read-only.
+
+    Byte-for-byte today's path whenever it can be written; otherwise core's
+    per-user fallback (nothing created, moved or migrated).  An older core
+    without the helper keeps today's path.
+    """
+    preferred = APP_ROOT / _STATE_REL
+    if _resolve_writable_path is None:
+        return preferred
+    chosen = _resolve_writable_path(_STATE_REL)
+    return preferred if chosen == resolve_path(_STATE_REL) else chosen
 
 # libprojectM log-level constants (projectm_log_level enum from logging.h)
 _PM_LOG_TRACE = 1
@@ -1056,8 +1077,15 @@ class ProjectMEffect(BaseEffect):
         return Path(__file__).parent / 'preset_manager_state.json'
 
     def _runtime_preset_state_file(self) -> Path:
-        """Return the runtime state file path for projectM manager state."""
-        return APP_ROOT / 'runtime' / 'projectm' / 'preset_manager_state.json'
+        """Return the runtime state file path for projectM manager state.
+
+        ``APP_ROOT/runtime/projectm/preset_manager_state.json`` exactly as
+        before, unless that cannot be written (an rpm/deb prefix or an
+        all-users Windows install, tools audit A-P2-13): core's
+        ``resolve_writable_path`` then puts it under the per-user state
+        folder.  The undo snapshots in ``states/`` follow it.
+        """
+        return _writable_state_file()
 
     @staticmethod
     def _load_state_payload(path: Path) -> dict[str, object] | None:
@@ -1103,6 +1131,10 @@ class ProjectMEffect(BaseEffect):
         """Migrate legacy preset-manager state into runtime state location."""
         runtime_state_file = self._runtime_preset_state_file()
         if runtime_state_file.exists():
+            return
+        if _writable_state_file() != APP_ROOT / _STATE_REL:
+            # Read-only install: never copy the shipped file into the
+            # per-user folder; _load_preset_state() reads it in place.
             return
         legacy_state_file = self._legacy_preset_state_file()
         if not legacy_state_file.exists():

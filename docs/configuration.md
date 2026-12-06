@@ -33,7 +33,12 @@ start_preset = ""
 - Keep `fps_hint` aligned with show target for smoother motion.
 - `start_preset` (or a random enabled preset when empty) loads when the
   transition into projectM has ended, blending in per `smooth_transition`.
-- Preset manager state is persisted at `drop-ins/projectm-01/preset_manager_state.json`.
+- Preset manager state is persisted at `runtime/projectm/preset_manager_state.json`,
+  with undo snapshots in `runtime/projectm/states/`.  When the app folder cannot
+  be written (an rpm/deb or all-users Windows install) both go under the
+  per-user state folder instead (`~/.local/state/unicorn-viz/` on Linux); the
+  shipped `drop-ins/projectm-01/preset_manager_state.json` is then read in
+  place until the first save, never copied.
 - Non-permanent delete operations move presets into `drop-ins/projectm-01/preset-trash/`.
 
 ## Related Docs
