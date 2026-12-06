@@ -2,7 +2,7 @@
 
 Owner: Drop-in Maintainers
 Status: active
-Last updated: 2026-05-24
+Last updated: 2026-12-06
 
 ## Purpose
 
@@ -23,7 +23,8 @@ Troubleshooting guide for native projectM integration and preset playback.
 ### Preset switching appears stalled
 
 - Check `lock_preset` setting.
-- Use `Ctrl+N`/`Ctrl+P` to confirm manual preset change works.
+- Use the next/previous preset keys (see the `H` help overlay) to confirm
+  manual preset change works.
 
 ### Performance instability
 

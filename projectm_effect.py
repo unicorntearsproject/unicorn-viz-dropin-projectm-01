@@ -69,7 +69,7 @@ keep.
 """
 from __future__ import annotations
 
-__version__ = '0.12.14'
+__version__ = '0.12.15'
 
 import ctypes
 import ctypes.util
@@ -233,9 +233,11 @@ def _live_bridge_owner() -> ProjectMEffect | None:
 # rescan_preset_files(); see _scan_preset_files() for why.
 _file_scan_cache: list[tuple[Path, Path, str]] | None = None
 
-# Guards the background catalog rebuild hand-off.  Module level because the
-# caches it protects are module level too, and because it must exist even for
-# instances built without running _init() (the manager tests do exactly that).
+# Guards the one-time catalog build, so prescan_catalog_async() (background,
+# during the splash) and warm_up() (main thread, after it) never both scan, and
+# the background catalog rebuild hand-off.  Module level because the caches it
+# protects are module level too, and because it must exist even for instances
+# built without running _init() (the manager tests do exactly that).
 _catalog_lock = threading.Lock()
 
 # Module-level catalog cache: populated by warm_up() or on first _build_preset_catalog()
@@ -252,10 +254,6 @@ _SOLID_COLOR_DURATION_DEFAULT = 0.2
 # Standard deviation (0-255 scale) of the pooled sampled pixels below
 # which a frame counts as "functionally one color".
 _SOLID_COLOR_STD_THRESHOLD_DEFAULT = 4.0
-
-# Guards the one-time catalog build so prescan_catalog_async() (background,
-# during the splash) and warm_up() (main thread, after it) never both scan.
-_catalog_lock = threading.Lock()
 
 _VERT = """
 #version 330
@@ -1432,8 +1430,16 @@ class ProjectMEffect(BaseEffect):
         deleted = payload.get('deleted_presets', [])
         if isinstance(disabled, list):
             self._disabled_presets = {str(p).strip() for p in disabled if str(p).strip()}
+        else:
+            # Audit 2026-11-26 P3-43: was ignored silently, then overwritten
+            # by the next save.
+            log.warning('ProjectM preset state: disabled_presets is not a list, '
+                        'ignored: %s', state_file)
         if isinstance(deleted, list):
             self._deleted_presets = {str(p).strip() for p in deleted if str(p).strip()}
+        else:
+            log.warning('ProjectM preset state: deleted_presets is not a list, '
+                        'ignored: %s', state_file)
 
     def _save_preset_state(self) -> None:
         """Persist disabled/deleted preset state for future sessions."""

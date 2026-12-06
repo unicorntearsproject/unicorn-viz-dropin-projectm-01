@@ -1,6 +1,6 @@
 # projectm-01 — ProjectM Effect
 
-**Version 0.12.14**
+**Version 0.12.15**
 
 
 A Unicorn Viz drop-in that embeds libprojectM / MilkDrop-style presets inside
@@ -37,9 +37,8 @@ start_preset = ""
 
 ## Hotkeys
 
-- `Ctrl+N` — next preset
-- `Ctrl+P` — previous preset
-- `Ctrl+R` — random preset
+See `HELP_ENTRIES` in `projectm_effect.py`, shown in the app's `H` help
+overlay; the preset manager's footer lists the keys that work inside it.
 
 ## Native Dependency
 
@@ -155,6 +154,7 @@ The modal browser UI and hotkey wiring for interactive browsing are tracked in
 
 ## Changelog
 
+- **0.12.15** — A preset state file whose `disabled_presets` or `deleted_presets` is not a list now logs a warning instead of being ignored silently (audit 2026-11-26 P3-43); the duplicate `_catalog_lock` definition is gone and the README and docs point to `HELP_ENTRIES` instead of keeping their own key lists (P3-49, P3-50).
 - **0.12.14** — On a read-only install (rpm/deb, an all-users Windows install) disabled/deleted preset state and its undo snapshots are saved again, in the per-user state folder (`~/.local/state/unicorn-viz/runtime/projectm/` on Linux) (tools audit A-P2-13); the shipped state file is read in place until then, never copied. A writable install uses exactly the same paths as before.
 - **0.12.13** — Destructive preset-manager keys get a two-press confirmation (audit 2026-11-26 P2-20): `Shift+Delete`, `Delete` in Quarantined and `Shift+Q` arm on the first press (`SURE? …`) and act on a second press within 3 s; auto-repeat, any other key or closing the manager disarms (the key wiring lives in core `unicornviz/hotkeys.py`).  `Ctrl+Z` after a `Shift+Q` now moves the files back to `presets/` (and restores their exclusion entries; `Ctrl+Y` moves them again), refusing without changing anything when a file cannot go back.  projectM renders into a private framebuffer at the effect's size and is blitted into the caller's viewport, so it fills the frame at `render.internal_scale < 1` and fits inside Candy Frame instead of being clipped (P2-22).
 - **0.12.12** — Preset compiles move off the costly frames (audit 2026-11-26 P2-23): the start preset loads when the transition into projectM ends and blends in (the crossfade shows the preset last on screen), and in the preset manager a held Up/Down loads only the preset it stops on (0.15 s settle).  The effects-browser thumbnail no longer drives the on-air projectM engine: it showed a random preset on air and resized the engine twice a frame; it now draws the fallback shader while projectM is on air (P2-25).

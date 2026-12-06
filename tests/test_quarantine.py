@@ -22,6 +22,11 @@ import projectm_effect as pm  # noqa: E402
 
 def _root(monkeypatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(pm.ProjectMEffect, '_dropin_root', staticmethod(lambda: tmp_path))
+    # Hermetic: quarantine_category() writes an undo snapshot beside the state
+    # file; unpatched, that landed in the checkout's runtime/projectm/states/
+    # on every run (audit 2026-11-26 P3-48).
+    monkeypatch.setattr(pm.ProjectMEffect, '_runtime_preset_state_file',
+                        lambda self: tmp_path / 'runtime' / 'preset_manager_state.json')
     return tmp_path
 
 
