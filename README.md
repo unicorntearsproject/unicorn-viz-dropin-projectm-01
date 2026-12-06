@@ -1,6 +1,6 @@
 # projectm-01 — ProjectM Effect
 
-**Version 0.12.12**
+**Version 0.12.13**
 
 
 A Unicorn Viz drop-in that embeds libprojectM / MilkDrop-style presets inside
@@ -123,9 +123,10 @@ reachable the same way: select them like any other category.
 The full excluded → quarantined → gone workflow is entirely manual, one
 preset at a time, from inside the manager: select a preset in `! Excluded`
 and press `Q` to move it to `! Quarantined`; from there, `R` restores it to
-its exact original path, or `Delete` removes it permanently — no trash, no
-confirmation, since anything reaching quarantine was already reviewed once
-by definition. See `HELP_ENTRIES` in `projectm_effect.py` (surfaced in the
+its exact original path, or `Delete` removes it permanently — no trash, since
+anything reaching quarantine was already reviewed once by definition, but
+like `Shift+Delete` and `Shift+Q` it takes a second press after `SURE?`.
+`Ctrl+Z` after a `Shift+Q` moves the files back to `presets/`. See `HELP_ENTRIES` in `projectm_effect.py` (surfaced in the
 app's own `H` help overlay) for the exact key bindings — this file doesn't
 duplicate them so they can't drift out of sync.
 
@@ -154,6 +155,7 @@ The modal browser UI and hotkey wiring for interactive browsing are tracked in
 
 ## Changelog
 
+- **0.12.13** — Destructive preset-manager keys get a two-press confirmation (audit 2026-11-26 P2-20): `Shift+Delete`, `Delete` in Quarantined and `Shift+Q` arm on the first press (`SURE? …`) and act on a second press within 3 s; auto-repeat, any other key or closing the manager disarms (the key wiring lives in core `unicornviz/hotkeys.py`).  `Ctrl+Z` after a `Shift+Q` now moves the files back to `presets/` (and restores their exclusion entries; `Ctrl+Y` moves them again), refusing without changing anything when a file cannot go back.  projectM renders into a private framebuffer at the effect's size and is blitted into the caller's viewport, so it fills the frame at `render.internal_scale < 1` and fits inside Candy Frame instead of being clipped (P2-22).
 - **0.12.12** — Preset compiles move off the costly frames (audit 2026-11-26 P2-23): the start preset loads when the transition into projectM ends and blends in (the crossfade shows the preset last on screen), and in the preset manager a held Up/Down loads only the preset it stops on (0.15 s settle).  The effects-browser thumbnail no longer drives the on-air projectM engine: it showed a random preset on air and resized the engine twice a frame; it now draws the fallback shader while projectM is on air (P2-25).
 - **0.12.11** — libprojectM no longer leaks GL state into the app: the GL state its render, preset loads and resizes change (framebuffers, viewport, scissor, enables, blend, program, VAO, textures and samplers on units 0-7) is saved before each call and restored after it (audit 2026-11-26 P2-22).  A preset whose file name is not valid UTF-8 loads instead of raising (P2-24).  Bulk enable/disable undo snapshots are written to the app's `runtime/projectm/states/` instead of the drop-in's own `states/` (now git-ignored; undo history from before the move is not carried over) (P2-21).
 - **0.12.10** — projectM's preset clock no longer jumps when the speed changes (a 1 → 2 change halved it): the effect declares `SPEED_TIME_BIAS` / `SPEED_TIME_SCALE` 1 / 0 so core's `apply_speed` leaves `self.time` alone (audit 2026-11-26 P2-1).

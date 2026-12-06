@@ -69,7 +69,7 @@ keep.
 """
 from __future__ import annotations
 
-__version__ = '0.12.12'
+__version__ = '0.12.13'
 
 import ctypes
 import ctypes.util
@@ -138,6 +138,10 @@ _GL_TEXTURE_BINDING_2D = 0x8069
 _GL_SAMPLER_BINDING = 0x8919
 # Texture units whose 2-D texture and sampler bindings are restored.
 _GL_GUARDED_UNITS = 8
+_GL_SCISSOR_TEST = 0x0C11
+_GL_COLOR_BUFFER_BIT = 0x4000
+_GL_NEAREST = 0x2600
+_GL_LINEAR = 0x2601
 
 # Lazy-loaded glReadPixels symbol used by the solid-color-preset detector.
 _gl_read_pixels: ctypes._CFuncPtr | None = None
@@ -317,6 +321,7 @@ class _GLStateGuard:
         self._active_texture = gl(b'glActiveTexture', None, u)
         self._bind_texture = gl(b'glBindTexture', None, u, u)
         self._bind_sampler = gl(b'glBindSampler', None, u, u)
+        self._blit = gl(b'glBlitFramebuffer', None, i, i, i, i, i, i, i, i, u, u)
         self._one = i(0)
         self._four = (i * 4)()
 
@@ -369,6 +374,24 @@ class _GLStateGuard:
             self._bind_texture(_GL_TEXTURE_2D, texture)
             self._bind_sampler(unit, sampler)
         self._active_texture(active)
+
+    def disable_scissor(self) -> None:
+        """Turn the scissor test off (``restore()`` turns it back on)."""
+        self._disable(_GL_SCISSOR_TEST)
+
+    def blit_into_viewport(self, src_fbo: int, width: int, height: int) -> None:
+        """Copy ``src_fbo``'s (0, 0, width, height) into the current viewport
+        of the bound draw framebuffer, scaling when the sizes differ.
+
+        Lives here because the guard already resolves the entry points.  The
+        read binding is put back; the caller's scissor still applies.
+        """
+        read = self._int(_GL_READ_FRAMEBUFFER_BINDING)
+        x, y, w, h = self._int4(_GL_VIEWPORT)
+        self._bind_framebuffer(_GL_READ_FRAMEBUFFER, src_fbo)
+        flt = _GL_NEAREST if (w, h) == (width, height) else _GL_LINEAR
+        self._blit(0, 0, width, height, x, y, x + w, y + h, _GL_COLOR_BUFFER_BIT, flt)
+        self._bind_framebuffer(_GL_READ_FRAMEBUFFER, read)
 
 
 class _ProjectMBridge:
@@ -501,7 +524,32 @@ class _ProjectMBridge:
         else:
             self._gl_call(self._lib.projectm_opengl_render_frame, self._handle)
 
-    def prime(self, frames: int, base_time: float, step: float) -> None:
+    @property
+    def supports_offscreen(self) -> bool:
+        """True when the library exports ``projectm_opengl_render_frame_fbo``."""
+        return hasattr(self._lib, 'projectm_opengl_render_frame_fbo')
+
+    def _render_into(self, fbo: int) -> None:
+        """Render one frame into ``fbo`` with the caller's scissor off."""
+        def draw() -> None:
+            self.gl_state.disable_scissor()
+            self._lib.projectm_opengl_render_frame_fbo(self._handle, ctypes.c_uint32(fbo))
+        self._gl_call(draw)
+
+    def render_offscreen(self, fbo: int, width: int, height: int) -> None:
+        """Render into the private ``fbo`` (``width`` x ``height``, the size
+        projectM was given), then blit it into the caller's viewport.
+
+        projectM draws at (0, 0) of its own window size and ignores the
+        viewport, so rendering straight into the caller's target clipped or
+        misplaced it under ``render.internal_scale < 1`` and inside Candy
+        Frame's inset viewport (audit 2026-11-26 P2-22).
+        """
+        self._render_into(fbo)
+        self.gl_state.blit_into_viewport(fbo, width, height)
+
+    def prime(self, frames: int, base_time: float, step: float,
+              fbo: int | None = None) -> None:
         """Render throwaway frames to warm a freshly-loaded preset.
 
         A MilkDrop preset's "warm-up" is its feedback texture filling in over
@@ -512,11 +560,15 @@ class _ProjectMBridge:
 
         Every frame lands in the currently bound draw FBO and is immediately
         overdrawn by the caller's real render in the same tick, so nothing
-        intermediate reaches the screen.
+        intermediate reaches the screen.  With ``fbo`` the frames go to that
+        private framebuffer instead (see ``render_offscreen``).
         """
         for i in range(max(0, int(frames))):
             self._lib.projectm_set_frame_time(self._handle, float(base_time + step * (i + 1)))
-            self.render()
+            if fbo is None:
+                self.render()
+            else:
+                self._render_into(fbo)
 
     def _current_draw_fbo(self) -> int:
         value = ctypes.c_int(0)
@@ -672,17 +724,17 @@ class ProjectMEffect(BaseEffect):
     HELP_ENTRIES = [
         ('ProjectM Presets', 'Ctrl+M', 'Open preset manager'),
         ('ProjectM Presets', '/', 'Enter manager search mode'),
-        ('ProjectM Presets', 'Ctrl+Z', 'Undo last bulk manager state change'),
+        ('ProjectM Presets', 'Ctrl+Z', 'Undo last bulk manager change (moves quarantined files back)'),
         ('ProjectM Presets', 'Ctrl+Y / Ctrl+Shift+Z', 'Redo last bulk manager undo'),
         ('ProjectM Presets', 'Ctrl+N', 'Next preset'),
         ('ProjectM Presets', 'Ctrl+P', 'Previous preset'),
         ('ProjectM Presets', 'Ctrl+R', 'Random preset'),
         ('ProjectM Presets', 'Delete', 'Soft-delete selected preset to trash'),
-        ('ProjectM Presets', 'Shift+Delete', 'Hard-delete selected preset'),
+        ('ProjectM Presets', 'Shift+Delete', 'Hard-delete selected preset (press twice: SURE?)'),
         ('ProjectM Presets', 'Q (in Excluded category)', 'Move selected preset to quarantine'),
-        ('ProjectM Presets', 'Shift+Q (categories pane, Excluded/Disabled)', 'Quarantine every preset in that category'),
+        ('ProjectM Presets', 'Shift+Q (categories pane, Excluded/Disabled)', 'Quarantine every preset in that category (press twice: SURE?)'),
         ('ProjectM Presets', 'R (in Quarantined category)', 'Restore selected preset to its original path'),
-        ('ProjectM Presets', 'Delete (in Quarantined category)', 'Permanently delete (no trash, no confirmation)'),
+        ('ProjectM Presets', 'Delete (in Quarantined category)', 'Permanently delete, no trash (press twice: SURE?)'),
     ]
     _TOKEN_RE = re.compile(r'[a-z0-9]+')
 
@@ -1090,8 +1142,22 @@ class ProjectMEffect(BaseEffect):
         """
         return self._runtime_preset_state_file().parent / 'states'
 
-    def _write_state_snapshot(self, prefix: str, action: str) -> Path | None:
-        """Persist current manager state under the given snapshot prefix."""
+    def _write_state_snapshot(
+        self,
+        prefix: str,
+        action: str,
+        moves: list[dict[str, object]] | None = None,
+        state: tuple[set[str], set[str]] | None = None,
+    ) -> Path | None:
+        """Persist manager state under the given snapshot prefix.
+
+        ``state`` is (disabled, deleted) to record instead of the current
+        sets.  ``moves`` lists files the snapshotted action moved, each
+        ``{'from': original, 'to': moved-to, 'excluded': bool}``; restoring
+        the snapshot moves every ``to`` back to its ``from`` (audit
+        2026-11-26 P2-20: undo used to restore the state and leave the files
+        where the action had put them).
+        """
         states_dir = self._preset_states_dir()
         try:
             states_dir.mkdir(parents=True, exist_ok=True)
@@ -1103,18 +1169,19 @@ class ProjectMEffect(BaseEffect):
         ts = datetime.now(timezone.utc)
         timestamp = ts.strftime('%Y%m%dT%H%M%S-%fZ')
         snapshot_path = states_dir / f'{prefix}-{timestamp}-{action_token}.json'
-        payload = {
+        disabled, deleted = state if state is not None else (
+            self._disabled_presets, self._deleted_presets)
+        payload: dict[str, object] = {
             'version': 1,
             'created_at_utc': ts.isoformat(),
             'action': action_token,
-            'disabled_presets': sorted(self._disabled_presets),
-            'deleted_presets': sorted(self._deleted_presets),
+            'disabled_presets': sorted(disabled),
+            'deleted_presets': sorted(deleted),
         }
+        if moves:
+            payload['moves'] = moves
         try:
-            snapshot_path.write_text(
-                json.dumps(payload, indent=2, sort_keys=True) + '\n',
-                encoding='utf-8',
-            )
+            self._write_json_atomic(snapshot_path, payload)
         except OSError as exc:
             log.warning('ProjectM state snapshot save failed: %s', exc)
             return None
@@ -1141,29 +1208,46 @@ class ProjectMEffect(BaseEffect):
             except OSError:
                 pass
 
-    def _snapshot_bulk_state(self, action: str) -> None:
-        """Persist current state before a bulk enable/disable operation."""
-        if self._write_state_snapshot('state', action) is None:
+    def _snapshot_bulk_state(
+        self,
+        action: str,
+        moves: list[dict[str, object]] | None = None,
+        state: tuple[set[str], set[str]] | None = None,
+    ) -> None:
+        """Persist state before a bulk operation (see ``_write_state_snapshot``)."""
+        if self._write_state_snapshot('state', action, moves, state) is None:
             return
         # Any new bulk edit invalidates the redo chain.
         self._clear_snapshot_family('redo')
         self._prune_snapshot_family('state', keep=100)
 
-    def _restore_state_from_snapshot(self, snapshot_path: Path) -> tuple[str, str] | None:
-        """Load manager state from one snapshot file.
-
-        Returns (action, filename) on success.
-        """
+    @staticmethod
+    def _read_snapshot(snapshot_path: Path) -> dict | None:
+        """Parse one snapshot file; None when unreadable or malformed."""
         try:
             payload = json.loads(snapshot_path.read_text(encoding='utf-8'))
         except (OSError, json.JSONDecodeError):
             return None
+        if not isinstance(payload, dict):
+            return None
+        if not isinstance(payload.get('disabled_presets', []), list) \
+                or not isinstance(payload.get('deleted_presets', []), list):
+            return None
+        moves = payload.get('moves', [])
+        if not isinstance(moves, list) or not all(
+            isinstance(m, dict) and isinstance(m.get('from'), str) and isinstance(m.get('to'), str)
+            for m in moves
+        ):
+            return None
+        return payload
 
+    def _restore_state_from_snapshot(self, snapshot_path: Path, payload: dict) -> tuple[str, str]:
+        """Load manager state from one parsed snapshot.
+
+        Returns (action, filename).
+        """
         disabled = payload.get('disabled_presets', [])
         deleted = payload.get('deleted_presets', [])
-        if not isinstance(disabled, list) or not isinstance(deleted, list):
-            return None
-
         self._disabled_presets = {str(p).strip() for p in disabled if str(p).strip()}
         self._deleted_presets = {str(p).strip() for p in deleted if str(p).strip()}
         self._save_preset_state()
@@ -1179,59 +1263,124 @@ class ProjectMEffect(BaseEffect):
         action = str(payload.get('action', 'bulk')).strip() or 'bulk'
         return action, snapshot_path.name
 
-    def undo_last_bulk_state_change(self) -> str | None:
-        """Restore the most recent bulk state snapshot and return a summary."""
-        states_dir = self._preset_states_dir()
-        snapshots = sorted(states_dir.glob('state-*.json'), reverse=True)
-        if not snapshots:
-            return None
+    @staticmethod
+    def _in_dir(path: Path, root: Path) -> bool:
+        """True when ``path`` lies inside ``root``; its final component (a
+        preset may be a symlink) is not followed."""
+        if path.name in ('', '.', '..'):
+            return False
+        try:
+            (path.parent.resolve() / path.name).relative_to(root.resolve())
+        except (ValueError, OSError):
+            return False
+        return True
 
+    def _in_preset_dirs(self, path: Path) -> bool:
+        """True for a preset file path inside presets/ or quarantine/."""
+        return path.suffix.lower() in {'.milk', '.prjm'} and any(
+            self._in_dir(path, root)
+            for root in (self._default_presets_root(), self._quarantine_dir())
+        )
+
+    def _move_files_back(self, moves: list[dict[str, object]]) -> str | None:
+        """Move every ``to`` back to its ``from``; None on success, else why not.
+
+        All moves are checked before any happens: both ends inside presets/
+        or quarantine/, the file still at ``to``, nothing at ``from``.  Each
+        move is one rename (no copy, never an overwrite); if one fails, the
+        files already moved are put back.  Exclusion-list entries follow the
+        file (see ``quarantine_category``).
+        """
+        plan: list[tuple[Path, Path, bool]] = []
+        seen: set[Path] = set()
+        for move in moves:
+            back, now = Path(str(move['from'])), Path(str(move['to']))
+            if not (self._in_preset_dirs(back) and self._in_preset_dirs(now)):
+                return f'{now.name} is outside the preset folders'
+            if not (now.exists() or now.is_symlink()):
+                return f'{now.name} is no longer in {now.parent.name}/'
+            if back in seen or back.exists() or back.is_symlink():
+                return f'a file is already at {back.parent.name}/{back.name}'
+            seen.add(back)
+            plan.append((now, back, bool(move.get('excluded', False))))
+        done: list[tuple[Path, Path]] = []
+        try:
+            for now, back, _excluded in plan:
+                back.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(now, back)
+                done.append((now, back))
+        except OSError as exc:
+            for now, back in reversed(done):
+                try:
+                    os.rename(back, now)
+                except OSError as undo_exc:
+                    log.warning('ProjectM: could not put %s back: %s', back, undo_exc)
+            return f'move failed: {exc}'
+        presets_root = self._default_presets_root()
+        for now, back, excluded in plan:
+            if not excluded:
+                continue
+            if self._in_dir(back, presets_root):
+                self._save_excluded_preset_entry(back)
+            else:
+                self._remove_excluded_preset_entry(self._exclusion_key(now))
+        for _now, back, _excluded in plan:
+            log.info('ProjectM preset moved back: %s', back)
+        return None
+
+    def _step_snapshot(self, family: str, counter: str, counter_action: str,
+                       verb: str) -> str | None:
+        """Restore the newest ``family`` snapshot, first saving the current
+        state as a ``counter`` snapshot so the step can be reversed.
+
+        Files the snapshotted action moved are moved back first; when any
+        cannot be, nothing changes, the snapshot is kept and the reason is
+        returned as ``'refused: ...'``.
+        """
+        states_dir = self._preset_states_dir()
+        snapshots = sorted(states_dir.glob(f'{family}-*.json'), reverse=True)
         for snapshot_path in snapshots:
-            # Snapshot current state so undo has a redo path.
-            self._write_state_snapshot('redo', 'redo-step')
-            restored = self._restore_state_from_snapshot(snapshot_path)
-            if restored is None:
+            payload = self._read_snapshot(snapshot_path)
+            if payload is None:
                 try:
                     snapshot_path.unlink()
                 except OSError:
                     pass
                 continue
+            moves = payload.get('moves', [])
+            refusal = self._move_files_back(moves) if moves else None
+            if refusal is not None:
+                log.warning('ProjectM %s refused (%s): %s', verb, snapshot_path.name, refusal)
+                return f'refused: {refusal}'
+            reverse = [
+                {'from': m['to'], 'to': m['from'], 'excluded': bool(m.get('excluded', False))}
+                for m in moves
+            ]
+            self._write_state_snapshot(counter, counter_action, reverse or None)
+            if moves:
+                # The cached walk has no record of a file that came back.
+                self.rescan_preset_files()
+            restored_action, restored_from = self._restore_state_from_snapshot(
+                snapshot_path, payload)
             try:
                 snapshot_path.unlink()
             except OSError:
                 pass
-            self._prune_snapshot_family('redo', keep=100)
-            restored_action, restored_from = restored
-            log.info('ProjectM undo: restored %s (%s)', restored_action, restored_from)
+            self._prune_snapshot_family(counter, keep=100)
+            log.info('ProjectM %s: %s (%s)', verb, restored_action, restored_from)
             return f'{restored_action} ({restored_from})'
         return None
+
+    def undo_last_bulk_state_change(self) -> str | None:
+        """Restore the most recent bulk state snapshot and return a summary.
+
+        A bulk move (Shift+Q) is undone by moving its files back.
+        """
+        return self._step_snapshot('state', 'redo', 'redo-step', 'undo')
 
     def redo_last_bulk_state_change(self) -> str | None:
         """Re-apply the most recently undone bulk state snapshot."""
-        states_dir = self._preset_states_dir()
-        snapshots = sorted(states_dir.glob('redo-*.json'), reverse=True)
-        if not snapshots:
-            return None
-
-        for snapshot_path in snapshots:
-            # Snapshot current state so redo can be undone again.
-            self._write_state_snapshot('state', 'undo-redo-step')
-            restored = self._restore_state_from_snapshot(snapshot_path)
-            if restored is None:
-                try:
-                    snapshot_path.unlink()
-                except OSError:
-                    pass
-                continue
-            try:
-                snapshot_path.unlink()
-            except OSError:
-                pass
-            self._prune_snapshot_family('state', keep=100)
-            restored_action, restored_from = restored
-            log.info('ProjectM redo: re-applied %s (%s)', restored_action, restored_from)
-            return f'{restored_action} ({restored_from})'
-        return None
+        return self._step_snapshot('redo', 'state', 'undo-redo-step', 'redo')
 
     def _load_preset_state(self) -> None:
         """Load persisted disabled/deleted preset state from disk."""
@@ -1956,6 +2105,53 @@ class ProjectMEffect(BaseEffect):
         # same-tick guard stays armed and is retried next frame.
         self._load_current_preset(bool(self.config.get('smooth_transition', True)))
 
+    #: Audit 2026-11-26 P2-20: the preset manager's permanent deletes and its
+    #: bulk move take two presses.  The first arms (the caller shows
+    #: ``destructive_prompt()``); the same action on the same target pressed
+    #: again within ``CONFIRM_WINDOW_S`` seconds confirms.  Anything else
+    #: (``cancel_destructive()``, another action or target, the window
+    #: running out, closing the manager) disarms; a key auto-repeat never
+    #: confirms.  Same arm-then-confirm shape as media-01's SURE? menu rows.
+    CONFIRM_WINDOW_S = 3.0
+    _CONFIRM_LABELS = {
+        'hard-delete': 'HARD-DELETE',
+        'delete-quarantined': 'DELETE FOR GOOD',
+        'quarantine-category': 'QUARANTINE ALL IN',
+    }
+    _confirm_armed: tuple[str, str, float] | None = None
+
+    def confirm_destructive(self, action: str, target: str, *, repeat: bool = False) -> bool:
+        """Return True when this press confirms ``action`` on ``target``.
+
+        ``action`` is a ``_CONFIRM_LABELS`` key; ``target`` names what it
+        acts on (a preset path or a category).  ``repeat`` is the key
+        event's auto-repeat flag: a repeat leaves the armed state alone, so
+        holding the key can neither confirm nor re-arm.
+        """
+        if repeat:
+            return False
+        now = self._clock()
+        armed = self._confirm_armed
+        if armed is not None and armed[:2] == (action, target) and now - armed[2] <= self.CONFIRM_WINDOW_S:
+            self._confirm_armed = None
+            return True
+        self._confirm_armed = (action, target, now)
+        return False
+
+    def cancel_destructive(self) -> None:
+        """Disarm a pending confirmation (any other key in the manager)."""
+        self._confirm_armed = None
+
+    def destructive_prompt(self) -> str | None:
+        """The SURE? line for the armed action, or None when nothing is armed."""
+        armed = self._confirm_armed
+        if armed is None or self._clock() - armed[2] > self.CONFIRM_WINDOW_S:
+            return None
+        action, target = armed[0], armed[1]
+        label = self._CONFIRM_LABELS.get(action, action.upper())
+        name = Path(target).stem if action != 'quarantine-category' else target
+        return f'SURE? {label} {name} -- press again to confirm'
+
     def set_manager_preview_active(self, active: bool) -> None:
         """Toggle manager preview mode to pause automatic preset mutation.
 
@@ -1964,6 +2160,7 @@ class ProjectMEffect(BaseEffect):
         """
         if not active and self._preview_load_due is not None:
             self._load_current_preset(bool(self.config.get('smooth_transition', True)))
+        self._confirm_armed = None
         self._manager_preview_active = bool(active)
         if self._manager_preview_active:
             self._preset_timer = 0.0
@@ -2035,16 +2232,54 @@ class ProjectMEffect(BaseEffect):
         if self._bridge is not None:
             self._bridge.set_window_size(width, height)
 
+    #: Private render target projectM draws into: (framebuffer, colour
+    #: texture, depth renderbuffer), sized ``self.width`` x ``self.height``.
+    _pm_target: tuple | None = None
+
+    def _private_target(self):
+        """Return the private framebuffer for this frame, or None for the
+        direct path (a library without the FBO entry point).
+
+        Built on first use and rebuilt when the effect size changes, so the
+        allocation never sits on a steady-state frame (audit P2-22).
+        """
+        if not bool(getattr(self._bridge, 'supports_offscreen', False)):
+            return None
+        size = (max(1, int(self.width)), max(1, int(self.height)))
+        held = self._pm_target
+        if held is not None and held[1].size == size:
+            return held[0]
+        self._release_private_target()
+        tex = self.ctx.texture(size, 4)
+        depth = self.ctx.depth_renderbuffer(size)
+        fbo = self.ctx.framebuffer(color_attachments=[tex], depth_attachment=depth)
+        self._pm_target = (fbo, tex, depth)
+        return fbo
+
+    def _release_private_target(self) -> None:
+        """Free the private framebuffer and its attachments, if any."""
+        held, self._pm_target = self._pm_target, None
+        if held is not None:
+            for obj in held:
+                obj.release()
+
     def render(self) -> None:
         if self._bridge is not None:
             try:
                 if self._preview_load_due is not None:
                     self._service_preview_load()
+                target = self._private_target()
                 if self._prime_pending > 0:
                     frames = self._prime_pending
                     self._prime_pending = 0
-                    self._bridge.prime(frames, float(self.time), 1.0 / 60.0)
-                self._bridge.render()
+                    if target is None:
+                        self._bridge.prime(frames, float(self.time), 1.0 / 60.0)
+                    else:
+                        self._bridge.prime(frames, float(self.time), 1.0 / 60.0, target.glo)
+                if target is None:
+                    self._bridge.render()
+                else:
+                    self._bridge.render_offscreen(target.glo, self.width, self.height)
                 if (
                     not self._manager_preview_active
                     and not bool(self.config.get('lock_preset', False))
@@ -2337,8 +2572,8 @@ class ProjectMEffect(BaseEffect):
     # A holding area between "auto-excluded" and "gone for good". Presets
     # move here from presets/ via the manager's Excluded category ('q'),
     # can be restored back to their exact original relative path ('r'), or
-    # permanently deleted (Delete -- no confirmation, no trash: everything
-    # here was already reviewed once by definition).
+    # permanently deleted (Delete, confirmed by a second press -- no trash:
+    # everything here was already reviewed once by definition).
 
     QUARANTINE_CATEGORY = '! Quarantined'
     EXCLUDED_CATEGORY = '! Excluded'
@@ -2384,20 +2619,27 @@ class ProjectMEffect(BaseEffect):
         the next full rescan, and that's exactly the mechanism that already
         stops a stale scan entry from resurrecting a moved-away preset.
         """
+        return self._quarantine_one(path_str) is not None
+
+    def _quarantine_one(self, path_str: str) -> dict[str, object] | None:
+        """``quarantine_preset()``'s move; returns it as a snapshot move
+        entry (see ``_write_state_snapshot``) or None when nothing moved."""
         source = Path(path_str)
         rel = self._relative_to_presets_root(source)
         if rel is None or not source.is_file():
             log.warning('ProjectM: cannot quarantine (not under presets/): %s', path_str)
-            return False
+            return None
         source_key = str(source.resolve())
         dest = self._quarantine_dir() / rel
+        exclusion_key = self._exclusion_key(source)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(source), str(dest))
         except OSError as exc:
             log.warning('ProjectM: quarantine move failed for %s: %s', path_str, exc)
-            return False
-        self._remove_excluded_preset_entry(self._exclusion_key(source))
+            return None
+        excluded = exclusion_key in self._load_excluded_presets()
+        self._remove_excluded_preset_entry(exclusion_key)
         self._deleted_presets.add(source_key)
         # Same cleanup delete_presets() does on physical removal -- a
         # disabled preset that gets quarantined would otherwise leave a
@@ -2406,7 +2648,7 @@ class ProjectMEffect(BaseEffect):
         self._disabled_presets.discard(source_key)
         self._save_preset_state()
         log.info('ProjectM preset quarantined: %s', rel.as_posix())
-        return True
+        return {'from': str(source), 'to': str(dest), 'excluded': excluded}
 
     def quarantine_category(self, category: str) -> int:
         """Quarantine every preset currently shown under ``category``.
@@ -2437,10 +2679,12 @@ class ProjectMEffect(BaseEffect):
             for entry in self.preset_catalog()
             if entry['category_key'] == category
         ]
-        count = 0
-        for path in paths:
-            if self.quarantine_preset(path):
-                count += 1
+        before = (set(self._disabled_presets), set(self._deleted_presets))
+        moves = [m for m in (self._quarantine_one(path) for path in paths) if m is not None]
+        count = len(moves)
+        if count > 0:
+            # Undoable: Ctrl+Z moves these files back (audit 2026-11-26 P2-20).
+            self._snapshot_bulk_state('quarantine-category', moves, before)
         # Only Disabled leaves stale self._preset_catalog entries behind
         # (see docstring); Excluded is synthesized fresh from
         # _load_excluded_presets() on every preset_catalog() call, so a
@@ -2480,9 +2724,10 @@ class ProjectMEffect(BaseEffect):
     def delete_quarantined_preset(self, path_str: str) -> bool:
         """Permanently delete a quarantined preset.
 
-        No trash, no confirmation: everything in quarantine/ was already
-        reviewed once by definition (it only ever arrives there via 'q'
-        on an already-auto-excluded preset).
+        No trash: everything in quarantine/ was already reviewed once by
+        definition (it only ever arrives there via 'q' on an
+        already-auto-excluded preset).  The key handler confirms first
+        (``confirm_destructive``).
         """
         target = Path(path_str)
         try:
@@ -2527,6 +2772,7 @@ class ProjectMEffect(BaseEffect):
         # avoid costly projectM re-initialization churn.
         self._release_bridge_ownership()
         self._bridge = None
+        self._release_private_target()
         self._fallback_vao.release()
         self._fallback_vbo.release()
         self._fallback_prog.release()

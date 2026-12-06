@@ -12,7 +12,14 @@ Describe ProjectM drop-in integration with Unicorn Viz rendering/audio systems.
 
 - Implements a standard effect class in playlist flow.
 - Feeds live waveform PCM to projectM bridge each frame.
-- Renders into active framebuffer and participates in transitions like other effects.
+- Renders into a private framebuffer at the effect's size (the size projectM
+  is given), then blits it into the caller's framebuffer at the caller's
+  viewport, scaling when they differ (audit 2026-11-26 P2-22): projectM
+  draws at (0, 0) of its own size and ignores the viewport, so drawing
+  straight into the app's target clipped it at `render.internal_scale < 1`
+  and cropped it inside Candy Frame.  A library without
+  `projectm_opengl_render_frame_fbo` keeps the direct path.  Participates in
+  transitions like other effects.
 - Preset loads compile shaders on the render thread, so they are kept off the
   costly frames: the start preset loads once the scene transition into the
   effect has ended (the crossfade shows the preset the engine last had up),
