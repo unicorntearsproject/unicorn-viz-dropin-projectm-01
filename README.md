@@ -1,6 +1,6 @@
 # projectm-01 — ProjectM Effect
 
-**Version 0.12.9**
+**Version 0.12.10**
 
 
 A Unicorn Viz drop-in that embeds libprojectM / MilkDrop-style presets inside
@@ -154,6 +154,7 @@ The modal browser UI and hotkey wiring for interactive browsing are tracked in
 
 ## Changelog
 
+- **0.12.10** — projectM's preset clock no longer jumps when the speed changes (a 1 → 2 change halved it): the effect declares `SPEED_TIME_BIAS` / `SPEED_TIME_SCALE` 1 / 0 so core's `apply_speed` leaves `self.time` alone (audit 2026-11-26 P2-1).
 - **0.12.9** — Bulk delete in the preset manager no longer follows symlinks. For a preset that is a symlink, Shift+Delete used to delete the real file it pointed at (anywhere on disk) and Delete moved that real file into `preset-trash/`; both now act on the link only.
 - **0.12.8** — **`solid_color_skip_enabled` now defaults to `false`**
   (was `true`), opt-in instead of opt-out: the library is already clean

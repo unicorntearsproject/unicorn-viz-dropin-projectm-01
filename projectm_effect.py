@@ -69,7 +69,7 @@ keep.
 """
 from __future__ import annotations
 
-__version__ = '0.12.9'
+__version__ = '0.12.10'
 
 import ctypes
 import ctypes.util
@@ -512,6 +512,9 @@ class ProjectMEffect(BaseEffect):
     NAME = 'ProjectM Presets'
     AUTHOR = 'unicorn-viz drop-in'
     TAGS = ['projectm', 'milkdrop', 'chill', 'groovy', 'energetic', 'intense', 'hard']
+    # projectM is clocked by self.time: a speed change leaves it alone.
+    SPEED_TIME_BIAS = 1.0
+    SPEED_TIME_SCALE = 0.0
     PING_PONG_FRIENDS: list[str] = []
     HELP_ENTRIES = [
         ('ProjectM Presets', 'Ctrl+M', 'Open preset manager'),
