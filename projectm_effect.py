@@ -69,7 +69,7 @@ keep.
 """
 from __future__ import annotations
 
-__version__ = '0.12.11'
+__version__ = '0.12.12'
 
 import ctypes
 import ctypes.util
@@ -82,6 +82,7 @@ import shutil
 import tempfile
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
@@ -188,6 +189,19 @@ _global_log_cb: _LogCbType | None = None
 # Keep one bridge alive for the app lifetime so returning to ProjectM presets
 # does not need to recreate the native projectM engine each time.
 _shared_bridge: _ProjectMBridge | None = None
+
+# The instance whose picture the shared bridge is drawing (audit 2026-11-26
+# P2-25).  The effects browser builds a second, thumbnail-size instance while
+# the on-air one is still running; sharing the native engine let that
+# thumbnail resize it, load a random preset into it and take over its
+# callbacks.  A weak reference, so an instance core never destroyed cannot
+# hold the bridge forever.
+_bridge_owner: weakref.ReferenceType[ProjectMEffect] | None = None
+
+
+def _live_bridge_owner() -> ProjectMEffect | None:
+    """Return the instance that currently drives the shared bridge, if any."""
+    return _bridge_owner() if _bridge_owner is not None else None
 
 # Module-level filesystem-scan cache: the raw preset walk, independent of
 # which presets are currently enabled/disabled/trashed.  Cleared only by
@@ -677,6 +691,20 @@ class ProjectMEffect(BaseEffect):
     _catalog_generation: int = 0
     _pending_catalog: tuple[list[_PresetCatalogItem], bool] | None = None
 
+    #: Audit 2026-11-26 P2-23: a preset load compiles shaders synchronously
+    #: on the render thread.  The start preset waits until the scene
+    #: transition into this effect has ended (``_start_preset_pending``), and
+    #: while the preset manager is open a selection change only arms a load
+    #: that fires once the selection has been still for ``_PREVIEW_SETTLE_S``
+    #: seconds, so a held Up/Down compiles only the preset it stops on.
+    _PREVIEW_SETTLE_S = 0.15
+    _clock = staticmethod(time.monotonic)
+    _start_preset_pending: bool = False
+    _preview_load_due: float | None = None
+    #: True for an instance built while another instance of a different size
+    #: (the on-air one) drives the shared bridge; see ``_bridge_owner``.
+    _bridge_guest: bool = False
+
     def _init(self) -> None:
         self.parameters = {
             'speed': 1.0,
@@ -743,6 +771,28 @@ class ProjectMEffect(BaseEffect):
         self._treble = 0.0
         self.failed_presets: dict[str, str] = {}
 
+        owner = _live_bridge_owner()
+        if owner is not None and (owner.width, owner.height) != (self.width, self.height):
+            # A differently sized instance next to a live one is the effects
+            # browser thumbnail (a scene switch builds at the canvas size).
+            # It draws the fallback shader and leaves the native engine to
+            # the on-air instance; update() hands it the bridge if that
+            # instance goes away first.
+            self._bridge_guest = True
+            log.info('ProjectM: bridge in use on air; %dx%d instance draws the fallback',
+                     self.width, self.height)
+            return
+        self._claim_bridge()
+
+    def _claim_bridge(self) -> None:
+        """Attach to (creating if needed) the shared bridge and own it.
+
+        Arms the start preset rather than loading it; see
+        ``_start_preset_pending``.  On failure the effect stays on the
+        fallback shader.
+        """
+        global _bridge_owner
+        self._bridge_guest = False
         try:
             library_hint = str(self.config.get('projectm_library', '')).strip()
             global _shared_bridge
@@ -764,7 +814,8 @@ class ProjectMEffect(BaseEffect):
                 self._make_switch_failed_cb(),
                 self._make_switch_requested_cb(),
             )
-            self._load_start_preset()
+            _bridge_owner = weakref.ref(self)
+            self._start_preset_pending = True
             log.info('ProjectMEffect ready with %d preset(s)', len(self._preset_paths))
         except Exception as exc:
             self._bridge = None
@@ -1733,15 +1784,19 @@ class ProjectMEffect(BaseEffect):
     def _load_start_preset(self) -> None:
         if self._bridge is None:
             return
+        # Runs once the transition into the effect has ended (P2-23), with
+        # the previous preset already on screen, so it blends like any other
+        # preset change instead of cutting.
+        smooth = bool(self.config.get('smooth_transition', True))
         start_preset = str(self.config.get('start_preset', '')).strip()
         if start_preset:
             for idx, path in enumerate(self._preset_paths):
                 if path.name == start_preset or str(path) == start_preset:
                     self._preset_index = idx
-                    self._load_current_preset(False)
+                    self._load_current_preset(smooth)
                     return
         if self._preset_paths:
-            self._load_current_preset(False)
+            self._load_current_preset(smooth)
         else:
             self._bridge.load_preset('idle://', False)
             self._active_label = 'idle://'
@@ -1765,6 +1820,11 @@ class ProjectMEffect(BaseEffect):
             )
             return
         self._preset_load_tick = self._update_tick
+        # Any load supersedes a deferred one (P2-23): an external caller
+        # picking a preset mid-transition must not be overridden by the start
+        # preset when the transition ends.
+        self._start_preset_pending = False
+        self._preview_load_due = None
         path = self._preset_paths[self._preset_index % len(self._preset_paths)]
         log.info('ProjectM loading preset [%d/%d]: %s', self._preset_index + 1, len(self._preset_paths), path.name)
         self._bridge.load_preset(str(path), smooth)
@@ -1870,17 +1930,40 @@ class ProjectMEffect(BaseEffect):
         return self._active_label
 
     def goto_preset_path(self, preset_path: str) -> str | None:
-        """Go to a specific enabled preset by absolute path string."""
+        """Go to a specific enabled preset by absolute path string.
+
+        While the preset manager is open the selection moves at once but the
+        load is debounced (see ``_PREVIEW_SETTLE_S``); render() performs it.
+        """
         target = str(Path(preset_path).resolve())
         for idx, path in enumerate(self._preset_paths):
             if str(path.resolve()) == target:
                 self._preset_index = idx
+                if self._manager_preview_active and self._bridge is not None:
+                    self._preview_load_due = self._clock() + self._PREVIEW_SETTLE_S
+                    self._active_label = path.stem
+                    return self._active_label
                 self._load_current_preset(bool(self.config.get('smooth_transition', True)))
                 return self._active_label
         return None
 
+    def _service_preview_load(self) -> None:
+        """Load the manager's selection once it has settled (P2-23)."""
+        due = self._preview_load_due
+        if due is None or self._clock() < due:
+            return
+        # _load_current_preset() clears the deadline; one refused by its
+        # same-tick guard stays armed and is retried next frame.
+        self._load_current_preset(bool(self.config.get('smooth_transition', True)))
+
     def set_manager_preview_active(self, active: bool) -> None:
-        """Toggle manager preview mode to pause automatic preset mutation."""
+        """Toggle manager preview mode to pause automatic preset mutation.
+
+        Closing the manager loads a still-debounced selection at once, so a
+        revert or a final pick is never left waiting.
+        """
+        if not active and self._preview_load_due is not None:
+            self._load_current_preset(bool(self.config.get('smooth_transition', True)))
         self._manager_preview_active = bool(active)
         if self._manager_preview_active:
             self._preset_timer = 0.0
@@ -1898,7 +1981,16 @@ class ProjectMEffect(BaseEffect):
         self._bass = float(audio.bass)
         self._mid = float(audio.mid)
         self._treble = float(audio.treble)
+        if self._bridge_guest and self._bridge is None and _live_bridge_owner() is None:
+            # The on-air instance this one deferred to is gone (P2-25).
+            self._claim_bridge()
         if self._bridge is not None:
+            if _live_bridge_owner() is None:
+                # The owner was destroyed while this instance still draws
+                # (a replaced pending scene); keep a thumbnail from claiming
+                # the engine out from under it.
+                global _bridge_owner
+                _bridge_owner = weakref.ref(self)
             fps_hint = int(self.config.get('fps_hint', 60)) if dt <= 0.0 else int(max(1.0, min(240.0, round(1.0 / dt))))
             self._bridge.set_timing(self.time, fps_hint)
             self._bridge.add_pcm(audio.waveform)
@@ -1912,6 +2004,11 @@ class ProjectMEffect(BaseEffect):
                 bool(self.config.get('start_clean', False)),
                 self._texture_dirs(),
             )
+            if self._start_preset_pending and not self.transition_active:
+                # Deferred from _init() (P2-23): the compile lands after the
+                # crossfade, not on frames that already render two effects.
+                self._start_preset_pending = False
+                self._load_start_preset()
 
             if not self._manager_preview_active:
                 self._preset_timer += dt * max(0.1, float(self.parameters['speed']))
@@ -1941,6 +2038,8 @@ class ProjectMEffect(BaseEffect):
     def render(self) -> None:
         if self._bridge is not None:
             try:
+                if self._preview_load_due is not None:
+                    self._service_preview_load()
                 if self._prime_pending > 0:
                     frames = self._prime_pending
                     self._prime_pending = 0
@@ -1960,6 +2059,7 @@ class ProjectMEffect(BaseEffect):
                 global _shared_bridge
                 if _shared_bridge is self._bridge:
                     _shared_bridge = None
+                self._release_bridge_ownership()
                 self._bridge = None
                 self._active_label = 'projectM render error'
 
@@ -2416,9 +2516,16 @@ class ProjectMEffect(BaseEffect):
             target = path.resolve()
             _catalog_cache = [it for it in _catalog_cache if it.path.resolve() != target]
 
+    def _release_bridge_ownership(self) -> None:
+        """Stop counting as the bridge's owner, if this instance is it."""
+        global _bridge_owner
+        if _live_bridge_owner() is self:
+            _bridge_owner = None
+
     def destroy(self) -> None:
         # Intentionally keep the shared bridge alive across effect switches to
         # avoid costly projectM re-initialization churn.
+        self._release_bridge_ownership()
         self._bridge = None
         self._fallback_vao.release()
         self._fallback_vbo.release()

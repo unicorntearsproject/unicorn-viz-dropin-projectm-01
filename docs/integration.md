@@ -2,7 +2,7 @@
 
 Owner: Drop-in Maintainers
 Status: active
-Last updated: 2026-05-24
+Last updated: 2026-12-06
 
 ## Purpose
 
@@ -13,6 +13,17 @@ Describe ProjectM drop-in integration with Unicorn Viz rendering/audio systems.
 - Implements a standard effect class in playlist flow.
 - Feeds live waveform PCM to projectM bridge each frame.
 - Renders into active framebuffer and participates in transitions like other effects.
+- Preset loads compile shaders on the render thread, so they are kept off the
+  costly frames: the start preset loads once the scene transition into the
+  effect has ended (the crossfade shows the preset the engine last had up),
+  and while the preset manager is open a selection change loads only after
+  it has been still for 0.15 s (`_PREVIEW_SETTLE_S`); closing the manager
+  loads a pending selection at once.
+- One native projectM engine is shared by every instance.  An instance built
+  at a different size while another one drives the engine (the effects
+  browser thumbnail) draws the fallback shader and never touches the engine;
+  it takes the engine over if the on-air instance is destroyed first.  A
+  same-size successor (a projectM to projectM scene change) shares it.
 
 ## Dependency Boundary
 
