@@ -69,7 +69,7 @@ keep.
 """
 from __future__ import annotations
 
-__version__ = '0.12.10'
+__version__ = '0.12.11'
 
 import ctypes
 import ctypes.util
@@ -117,6 +117,26 @@ _GL_DRAW_FRAMEBUFFER_BINDING = 0x8CA6
 _GL_RGB = 0x1907
 _GL_UNSIGNED_BYTE = 0x1401
 _PROJECTM_MONO = 1
+
+# GL state _GLStateGuard saves around libprojectM's render (values from
+# glcorearb.h, OpenGL 3.3 core).
+_GL_GUARDED_CAPS = (0x0BE2, 0x0B71, 0x0B44, 0x0C11)  # BLEND, DEPTH_TEST, CULL_FACE, SCISSOR_TEST
+_GL_BLEND_FACTORS = (0x80C9, 0x80C8, 0x80CB, 0x80CA)  # SRC_RGB, DST_RGB, SRC_ALPHA, DST_ALPHA
+_GL_BLEND_EQUATIONS = (0x8009, 0x883D)                 # EQUATION_RGB, EQUATION_ALPHA
+_GL_READ_FRAMEBUFFER_BINDING = 0x8CAA
+_GL_DRAW_FRAMEBUFFER = 0x8CA9
+_GL_READ_FRAMEBUFFER = 0x8CA8
+_GL_VIEWPORT = 0x0BA2
+_GL_SCISSOR_BOX = 0x0C10
+_GL_CURRENT_PROGRAM = 0x8B8D
+_GL_VERTEX_ARRAY_BINDING = 0x85B5
+_GL_ACTIVE_TEXTURE = 0x84E0
+_GL_TEXTURE0 = 0x84C0
+_GL_TEXTURE_2D = 0x0DE1
+_GL_TEXTURE_BINDING_2D = 0x8069
+_GL_SAMPLER_BINDING = 0x8919
+# Texture units whose 2-D texture and sampler bindings are restored.
+_GL_GUARDED_UNITS = 8
 
 # Lazy-loaded glReadPixels symbol used by the solid-color-preset detector.
 _gl_read_pixels: ctypes._CFuncPtr | None = None
@@ -240,6 +260,103 @@ void main() {
 """
 
 
+def _sdl_gl_resolve(name: bytes) -> int:
+    """Address of a GL entry point in the current SDL GL context (0 if absent)."""
+    return ctypes.cast(sdl2.SDL_GL_GetProcAddress(name), ctypes.c_void_p).value or 0
+
+
+class _GLStateGuard:
+    """Save and restore the GL state libprojectM changes inside its render.
+
+    moderngl caches what it last set -- bound framebuffer, viewport, enables,
+    blend, program -- and never re-reads GL, so whatever the native renderer
+    left behind (its own FBO or viewport, blending on, its program, VAO,
+    textures and samplers) leaked into the next pass drawn after it (audit
+    2026-11-26 P2-22).  ``save()`` reads the real state before the call and
+    ``restore()`` puts it back, which keeps moderngl's cache true.
+
+    ``resolve(name) -> address`` looks up GL entry points in the current
+    context: SDL's resolver in the app, any other one (EGL) in tests.  A
+    save plus restore is about 85 GL calls (tens of microseconds) per
+    guarded native call; render thread only.
+    """
+
+    def __init__(self, resolve) -> None:
+        def gl(name: bytes, restype, *argtypes):
+            address = resolve(name)
+            if not address:
+                raise RuntimeError(f'{name.decode()} not available in the active GL context')
+            return ctypes.CFUNCTYPE(restype, *argtypes)(address)
+
+        u, i = ctypes.c_uint, ctypes.c_int
+        self._get = gl(b'glGetIntegerv', None, u, ctypes.POINTER(i))
+        self._is_enabled = gl(b'glIsEnabled', ctypes.c_ubyte, u)
+        self._enable = gl(b'glEnable', None, u)
+        self._disable = gl(b'glDisable', None, u)
+        self._bind_framebuffer = gl(b'glBindFramebuffer', None, u, u)
+        self._viewport = gl(b'glViewport', None, i, i, i, i)
+        self._scissor = gl(b'glScissor', None, i, i, i, i)
+        self._blend_func = gl(b'glBlendFuncSeparate', None, u, u, u, u)
+        self._blend_equation = gl(b'glBlendEquationSeparate', None, u, u)
+        self._use_program = gl(b'glUseProgram', None, u)
+        self._bind_vertex_array = gl(b'glBindVertexArray', None, u)
+        self._active_texture = gl(b'glActiveTexture', None, u)
+        self._bind_texture = gl(b'glBindTexture', None, u, u)
+        self._bind_sampler = gl(b'glBindSampler', None, u, u)
+        self._one = i(0)
+        self._four = (i * 4)()
+
+    def _int(self, pname: int) -> int:
+        self._get(pname, ctypes.byref(self._one))
+        return int(self._one.value)
+
+    def _int4(self, pname: int) -> tuple[int, int, int, int]:
+        self._get(pname, self._four)
+        return tuple(self._four)  # type: ignore[return-value]
+
+    def save(self) -> tuple:
+        """Read the state ``restore()`` puts back."""
+        active = self._int(_GL_ACTIVE_TEXTURE)
+        units = []
+        for unit in range(_GL_GUARDED_UNITS):
+            self._active_texture(_GL_TEXTURE0 + unit)
+            units.append((self._int(_GL_TEXTURE_BINDING_2D), self._int(_GL_SAMPLER_BINDING)))
+        self._active_texture(active)
+        return (
+            self._int(_GL_DRAW_FRAMEBUFFER_BINDING),
+            self._int(_GL_READ_FRAMEBUFFER_BINDING),
+            self._int4(_GL_VIEWPORT),
+            self._int4(_GL_SCISSOR_BOX),
+            tuple(bool(self._is_enabled(cap)) for cap in _GL_GUARDED_CAPS),
+            tuple(self._int(p) for p in _GL_BLEND_FACTORS),
+            tuple(self._int(p) for p in _GL_BLEND_EQUATIONS),
+            self._int(_GL_CURRENT_PROGRAM),
+            self._int(_GL_VERTEX_ARRAY_BINDING),
+            active,
+            tuple(units),
+        )
+
+    def restore(self, state: tuple) -> None:
+        """Put back the state ``save()`` returned."""
+        (draw, read, viewport, scissor, caps, factors, equations,
+         program, vertex_array, active, units) = state
+        self._bind_framebuffer(_GL_DRAW_FRAMEBUFFER, draw)
+        self._bind_framebuffer(_GL_READ_FRAMEBUFFER, read)
+        self._viewport(*viewport)
+        self._scissor(*scissor)
+        for cap, on in zip(_GL_GUARDED_CAPS, caps):
+            (self._enable if on else self._disable)(cap)
+        self._blend_func(*factors)
+        self._blend_equation(*equations)
+        self._use_program(program)
+        self._bind_vertex_array(vertex_array)
+        for unit, (texture, sampler) in enumerate(units):
+            self._active_texture(_GL_TEXTURE0 + unit)
+            self._bind_texture(_GL_TEXTURE_2D, texture)
+            self._bind_sampler(unit, sampler)
+        self._active_texture(active)
+
+
 class _ProjectMBridge:
     """Thin ctypes bridge for the subset of libprojectM used in Phase 1."""
 
@@ -252,6 +369,8 @@ class _ProjectMBridge:
         if not self._handle:
             raise RuntimeError('projectM instance creation failed')
         self._gl_get_integerv = self._make_gl_get_integerv()
+        # Wraps every native call that can touch GL; see _gl_call().
+        self.gl_state = _GLStateGuard(_sdl_gl_resolve)
         # Per-instance callbacks (stored so ctypes wrappers survive GC)
         self._switch_failed_cb: _SwitchFailedCbType | None = None
         self._switch_requested_cb: _SwitchRequestedCbType | None = None
@@ -262,6 +381,19 @@ class _ProjectMBridge:
     @property
     def handle(self):
         return self._handle
+
+    def _gl_call(self, fn, *args) -> None:
+        """Run a native call that can touch GL state, then restore that state.
+
+        Rendering, loading a preset (shader compile, texture uploads) and a
+        window resize (FBO reallocation) all bind GL objects inside
+        libprojectM; see _GLStateGuard.
+        """
+        saved = self.gl_state.save()
+        try:
+            fn(*args)
+        finally:
+            self.gl_state.restore(saved)
 
     def destroy(self) -> None:
         if self._handle:
@@ -301,7 +433,8 @@ class _ProjectMBridge:
         if prev == current:
             return
         if prev is None or (prev[0], prev[1]) != (current[0], current[1]):
-            self._lib.projectm_set_window_size(self._handle, current[0], current[1])
+            self._gl_call(self._lib.projectm_set_window_size,
+                          self._handle, current[0], current[1])
         if prev is None or prev[2] != current[2]:
             self._lib.projectm_set_fps(self._handle, current[2])
         if prev is None or prev[3] != current[3]:
@@ -320,16 +453,21 @@ class _ProjectMBridge:
         self._configured = current
 
     def set_window_size(self, width: int, height: int) -> None:
-        self._lib.projectm_set_window_size(self._handle, width, height)
+        self._gl_call(self._lib.projectm_set_window_size, self._handle, width, height)
 
     def set_timing(self, frame_time_seconds: float, fps_hint: int) -> None:
         self._lib.projectm_set_frame_time(self._handle, float(frame_time_seconds))
         self._lib.projectm_set_fps(self._handle, int(fps_hint))
 
     def load_preset(self, preset_path: str, smooth_transition: bool) -> None:
-        self._lib.projectm_load_preset_file(
+        # os.fsencode, not .encode('utf-8'): a file name that is not valid
+        # UTF-8 reaches Python with surrogate escapes, and encoding it as
+        # UTF-8 raised out of update() until core quarantined the effect
+        # (audit 2026-11-26 P2-24).  fsencode gives back the original bytes.
+        self._gl_call(
+            self._lib.projectm_load_preset_file,
             self._handle,
-            preset_path.encode('utf-8'),
+            os.fsencode(preset_path),
             bool(smooth_transition),
         )
 
@@ -344,9 +482,10 @@ class _ProjectMBridge:
     def render(self) -> None:
         fbo = self._current_draw_fbo()
         if fbo != 0 and hasattr(self._lib, 'projectm_opengl_render_frame_fbo'):
-            self._lib.projectm_opengl_render_frame_fbo(self._handle, ctypes.c_uint32(fbo))
+            self._gl_call(self._lib.projectm_opengl_render_frame_fbo,
+                          self._handle, ctypes.c_uint32(fbo))
         else:
-            self._lib.projectm_opengl_render_frame(self._handle)
+            self._gl_call(self._lib.projectm_opengl_render_frame, self._handle)
 
     def prime(self, frames: int, base_time: float, step: float) -> None:
         """Render throwaway frames to warm a freshly-loaded preset.
@@ -889,8 +1028,16 @@ class ProjectMEffect(BaseEffect):
         return Path(__file__).parent / 'preset-trash'
 
     def _preset_states_dir(self) -> Path:
-        """Return path to timestamped manager state snapshots for undo."""
-        return Path(__file__).parent / 'states'
+        """Return path to timestamped manager state snapshots for undo.
+
+        Beside the manager state file under the app's runtime directory.
+        Through 0.12.10 they were written into the drop-in's own ``states/``,
+        leaving untracked files in the submodule after any bulk
+        enable/disable (audit 2026-11-26 P2-21); that directory is now
+        git-ignored and no longer read, so undo history from before the
+        move is not carried over.
+        """
+        return self._runtime_preset_state_file().parent / 'states'
 
     def _write_state_snapshot(self, prefix: str, action: str) -> Path | None:
         """Persist current manager state under the given snapshot prefix."""

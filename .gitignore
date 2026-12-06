@@ -27,6 +27,9 @@ dark_excluded.txt
 # Preset manager state (runtime-generated, not source)
 preset_manager_state.json
 preset_manager_states/
+# Bulk-edit undo snapshots: written here through 0.12.10, now under the app's
+# runtime/projectm/states/.  Ignored so leftovers do not dirty the submodule.
+states/
 
 # Runtime / editor / venv artefacts
 *.swp

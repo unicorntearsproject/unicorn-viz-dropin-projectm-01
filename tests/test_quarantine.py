@@ -454,11 +454,29 @@ def test_init_does_not_crash_on_a_cold_catalog(monkeypatch, tmp_path) -> None:
     this test goes through the real constructor instead."""
     moderngl = pytest.importorskip('moderngl')
     try:
-        ctx = moderngl.create_standalone_context()
+        # EGL, like the effect tests: a default-backend context created in a
+        # process that already holds EGL contexts killed the test run
+        # outright (no traceback) on Mesa.
+        ctx = moderngl.create_standalone_context(require=330, backend='egl')
     except Exception as exc:  # pragma: no cover - environment dependent
         pytest.skip(f'no headless GL context: {exc}')
     _root(monkeypatch, tmp_path)
     monkeypatch.setattr(pm, '_catalog_cache', None)
+    # Hermetic: the real constructor migrates the drop-in's legacy state file
+    # into APP_ROOT/runtime/ and loads libprojectM.  Run from a checkout,
+    # that wrote runtime/projectm/preset_manager_state.json into it (audit
+    # 2026-11-26 P3-48); keep the state under tmp_path and the native
+    # library out, so _init() takes its documented fallback path.
+    monkeypatch.setattr(pm.ProjectMEffect, '_runtime_preset_state_file',
+                        lambda self: tmp_path / 'runtime' / 'preset_manager_state.json')
+    monkeypatch.setattr(pm.ProjectMEffect, '_legacy_preset_state_file',
+                        lambda self: tmp_path / 'legacy_preset_manager_state.json')
+    monkeypatch.setattr(pm, '_shared_bridge', None)
+
+    def _no_native_projectm(*_args, **_kwargs):
+        raise RuntimeError('libprojectM is not loaded in tests')
+
+    monkeypatch.setattr(pm, '_ProjectMBridge', _no_native_projectm)
     _write(tmp_path / 'presets' / 'x.milk')
     try:
         effect = pm.ProjectMEffect(ctx, 16, 16, {})
